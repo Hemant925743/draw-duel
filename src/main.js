@@ -7,13 +7,18 @@ import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { createPad } from './pad.js';
 import { buildShape } from './shapes.js';
+import { createAim } from './aim.js';
+import { createEffects } from './effects.js';
 
 const SKY_YAW = 1.76;          // turns the mountains to face the camera
 const PLAYER_X = 5.5;          // half the distance between the fighters
 
 await RAPIER.init();
 const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
-world.createCollider(RAPIER.ColliderDesc.cuboid(60, 1, 60).setTranslation(0, -1, 0).setFriction(0.8));
+const events = new RAPIER.EventQueue(true);
+const ground = world.createCollider(RAPIER.ColliderDesc.cuboid(60, 1, 60).setTranslation(0, -1, 0).setFriction(0.8)
+  .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS));
+const fighters = new Map(); // collider handle -> fighter
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -150,7 +155,6 @@ for (let i = 0; i < 260; i++) {
 const mixers = [];
 function addFighter(x, color) {
   const fighter = SkeletonUtils.clone(soldier.scene);
-  fighter.position.x = x;
   fighter.rotation.y = Math.sign(x) * Math.PI / 2; // face the opponent
   fighter.traverse((o) => {
     if (!o.isMesh) return;
@@ -159,9 +163,14 @@ function addFighter(x, color) {
     o.material = o.material.clone();
     o.material.color.lerp(new THREE.Color(color), 0.35);
   });
-  scene.add(fighter);
+  const stand = new THREE.Group(); // moves and tilts when the fighter is hit
+  stand.position.x = x;
+  stand.add(fighter);
+  scene.add(stand);
   // Solid body, so drawn objects cannot pass through the fighter.
-  world.createCollider(RAPIER.ColliderDesc.capsule(0.55, 0.35).setTranslation(x, 0.9, 0));
+  const collider = world.createCollider(RAPIER.ColliderDesc.capsule(0.55, 0.35).setTranslation(x, 0.9, 0)
+    .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS));
+  fighters.set(collider.handle, { stand, home: x, offset: 0, speed: 0, name: x < 0 ? 'Player 1' : 'Player 2' });
 
   const ring = new THREE.Mesh(
     new THREE.RingGeometry(0.6, 0.72, 64),
@@ -186,7 +195,7 @@ const PLAYERS = [
 ];
 const MAX_OBJECTS = 12; // oldest objects are removed to keep the game smooth
 const objects = [];
-const ui = Object.fromEntries(['pad', 'turn', 'draw', 'cancel', 'clear', 'create'].map((id) => [id, document.getElementById(id)]));
+const ui = Object.fromEntries(['pad', 'turn', 'draw', 'cancel', 'clear', 'create', 'keep'].map((id) => [id, document.getElementById(id)]));
 let turn = 0;
 
 const pad = createPad(ui.pad, (strokes) => { ui.create.disabled = ui.clear.disabled = !strokes.length; });
@@ -196,11 +205,17 @@ function say(text) {
   ui.turn.style.color = PLAYERS[turn].css;
 }
 
-function setMode(mode) { // 'ready', 'drawing' or 'falling'
+const effects = createEffects(scene);
+const aim = createAim(renderer.domElement, scene, throwObject);
+let held = null;      // object waiting to be thrown
+let flight = null;    // seconds since the last throw, while things are still moving
+
+function setMode(mode) { // 'ready', 'drawing', 'aiming' or 'moving'
   const drawing = mode === 'drawing';
   ui.pad.hidden = ui.cancel.hidden = ui.clear.hidden = ui.create.hidden = !drawing;
   ui.draw.hidden = mode !== 'ready';
-  controls.enabled = !drawing;
+  ui.keep.hidden = mode !== 'aiming';
+  controls.enabled = mode === 'ready' || mode === 'moving';
 }
 
 function nextTurn() {
@@ -231,20 +246,71 @@ function createObject() {
     part.castShadow = part.receiveShadow = true;
     mesh.add(part);
   }
-  const x = player.side * (PLAYER_X - 2);
-  mesh.position.set(x, 3, 0);
+  const halfHeight = new THREE.Box3().setFromObject(mesh).getSize(new THREE.Vector3()).y / 2;
+  mesh.position.set(player.side * (PLAYER_X - 1), halfHeight + 1.9, 0); // above the fighter's head height
   scene.add(mesh);
-
-  const body = world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(x, 3, 0).setCcdEnabled(true));
-  shape.colliders.forEach((collider) => world.createCollider(collider, body));
-  body.recomputeMassPropertiesFromColliders();
-  objects.push({ mesh, body });
-  if (objects.length > MAX_OBJECTS) removeObject(objects[0]);
+  held = { mesh, colliders: shape.colliders, halfHeight };
 
   pad.clear();
-  setMode('falling');
-  say(`${player.name} made an object: ${Math.max(1, Math.round(body.mass()))} kg`);
-  setTimeout(nextTurn, 2500);
+  setMode('aiming');
+  aim.begin(mesh.position);
+  say(`${player.name}: drag back and release to throw`);
+}
+
+// Gives the held object a physics body, so it starts to move.
+function release(velocity, spin) {
+  const { mesh, colliders } = held;
+  const body = world.createRigidBody(RAPIER.RigidBodyDesc.dynamic()
+    .setTranslation(mesh.position.x, mesh.position.y, 0)
+    .setLinvel(velocity.x, velocity.y, 0)
+    .setAngvel({ x: 0, y: 0, z: spin })
+    .setCcdEnabled(true));
+  const handles = colliders.map((collider) => world.createCollider(collider, body).handle);
+  body.recomputeMassPropertiesFromColliders();
+  objects.push({ mesh, body, handles, speed: 0, hit: new Set() });
+  if (objects.length > MAX_OBJECTS) removeObject(objects[0]);
+  held = null;
+  aim.end();
+  setMode('moving');
+  flight = 0;
+  return Math.max(1, Math.round(body.mass()));
+}
+
+function throwObject(velocity) {
+  const kg = release(velocity, -velocity.x * 0.25);
+  say(`${PLAYERS[turn].name} threw ${kg} kg!`);
+}
+
+function keepAsShield() {
+  held.mesh.position.set(PLAYERS[turn].side * (PLAYER_X - 2), held.halfHeight + 0.1, 0);
+  // If something already lies there, set the shield down on top of it, not inside it.
+  const space = new THREE.Box3().setFromObject(held.mesh);
+  for (const { mesh } of objects) {
+    const other = new THREE.Box3().setFromObject(mesh);
+    if (other.min.x < space.max.x && other.max.x > space.min.x) {
+      held.mesh.position.y = Math.max(held.mesh.position.y, other.max.y + held.halfHeight + 0.1);
+    }
+  }
+  release(new THREE.Vector3(), 0);
+  say(`${PLAYERS[turn].name} placed a shield`);
+}
+
+// Called for every new contact reported by the physics engine.
+function onContact(first, second) {
+  const object = objects.find((o) => o.handles.includes(first) || o.handles.includes(second));
+  if (!object || object.speed < 3) return;
+  const fighter = fighters.get(first) ?? fighters.get(second);
+  const strength = Math.min(1, (object.body.mass() * object.speed) / 500);
+  if (fighter && !object.hit.has(fighter)) {
+    object.hit.add(fighter);
+    fighter.speed += Math.sign(fighter.home) * (2 + strength * 6); // pushed backwards
+    effects.impact(new THREE.Vector3(fighter.home, 1.2, 0.4), strength);
+    say(`${fighter.name} was hit!`);
+  } else if ((first === ground.handle || second === ground.handle) && !object.hit.has('ground')) {
+    object.hit.add('ground');
+    const { x } = object.body.translation();
+    effects.impact(new THREE.Vector3(x, 0.15, 0.2), strength);
+  }
 }
 
 ui.draw.onclick = () => {
@@ -256,6 +322,7 @@ ui.draw.onclick = () => {
 ui.cancel.onclick = () => { setMode('ready'); say(`${PLAYERS[turn].name}, your turn`); };
 ui.clear.onclick = () => pad.clear();
 ui.create.onclick = createObject;
+ui.keep.onclick = keepAsShield;
 
 document.getElementById('loading').remove();
 setMode('ready');
@@ -269,7 +336,14 @@ renderer.setAnimationLoop((time) => {
   const dt = Math.min(timer.getDelta(), 0.1);
   mixers.forEach((m) => m.update(dt));
 
-  for (pending += dt; pending >= STEP; pending -= STEP) world.step(); // same speed on every screen
+  for (pending += dt; pending >= STEP; pending -= STEP) { // same speed on every screen
+    for (const object of objects) {
+      const v = object.body.linvel();
+      object.speed = Math.hypot(v.x, v.y, v.z); // speed before any collision slows it
+    }
+    world.step(events);
+    events.drainCollisionEvents((first, second, started) => { if (started) onContact(first, second); });
+  }
   for (const object of [...objects]) {
     const position = object.body.translation();
     if (position.y < -5) { removeObject(object); continue; }
@@ -277,6 +351,21 @@ renderer.setAnimationLoop((time) => {
     object.mesh.quaternion.copy(object.body.rotation());
   }
 
+  for (const f of fighters.values()) { // spring back after a hit
+    f.speed += (-25 * f.offset - 7 * f.speed) * dt;
+    f.offset += f.speed * dt;
+    f.stand.position.x = f.home + f.offset;
+    f.stand.rotation.z = -f.offset * 0.3;
+  }
+
+  // The turn ends when everything has settled, or after 5 seconds.
+  if (flight !== null) {
+    flight += dt;
+    const settled = objects.every((o) => o.body.isSleeping() || o.speed < 0.4);
+    if (flight > 5 || (flight > 1.8 && settled)) { flight = null; nextTurn(); }
+  }
+
+  effects.update(dt);
   controls.update();
-  renderer.render(scene, camera);
+  effects.render(renderer, camera);
 });
