@@ -4,9 +4,16 @@ import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import { GroundedSkybox } from 'three/addons/objects/GroundedSkybox.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+import RAPIER from '@dimforge/rapier3d-compat';
+import { createPad } from './pad.js';
+import { buildShape } from './shapes.js';
 
 const SKY_YAW = 1.76;          // turns the mountains to face the camera
 const PLAYER_X = 5.5;          // half the distance between the fighters
+
+await RAPIER.init();
+const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+world.createCollider(RAPIER.ColliderDesc.cuboid(60, 1, 60).setTranslation(0, -1, 0).setFriction(0.8));
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -153,6 +160,8 @@ function addFighter(x, color) {
     o.material.color.lerp(new THREE.Color(color), 0.35);
   });
   scene.add(fighter);
+  // Solid body, so drawn objects cannot pass through the fighter.
+  world.createCollider(RAPIER.ColliderDesc.capsule(0.55, 0.35).setTranslation(x, 0.9, 0));
 
   const ring = new THREE.Mesh(
     new THREE.RingGeometry(0.6, 0.72, 64),
@@ -170,13 +179,104 @@ function addFighter(x, color) {
 addFighter(-PLAYER_X, 0x2f8cff);
 addFighter(PLAYER_X, 0xff4438).update(1.3); // offset so they don't breathe in sync
 
-document.getElementById('loading').remove();
+// --- Turns, drawing and falling objects ---
+const PLAYERS = [
+  { name: 'Player 1', side: -1, color: 0x2f8cff, css: '#5fd0ff' },
+  { name: 'Player 2', side: 1, color: 0xff4438, css: '#ff8a5c' },
+];
+const MAX_OBJECTS = 12; // oldest objects are removed to keep the game smooth
+const objects = [];
+const ui = Object.fromEntries(['pad', 'turn', 'draw', 'cancel', 'clear', 'create'].map((id) => [id, document.getElementById(id)]));
+let turn = 0;
 
+const pad = createPad(ui.pad, (strokes) => { ui.create.disabled = ui.clear.disabled = !strokes.length; });
+
+function say(text) {
+  ui.turn.textContent = text;
+  ui.turn.style.color = PLAYERS[turn].css;
+}
+
+function setMode(mode) { // 'ready', 'drawing' or 'falling'
+  const drawing = mode === 'drawing';
+  ui.pad.hidden = ui.cancel.hidden = ui.clear.hidden = ui.create.hidden = !drawing;
+  ui.draw.hidden = mode !== 'ready';
+  controls.enabled = !drawing;
+}
+
+function nextTurn() {
+  turn = 1 - turn;
+  setMode('ready');
+  say(`${PLAYERS[turn].name}, your turn`);
+}
+
+function removeObject(object) {
+  scene.remove(object.mesh);
+  object.mesh.children.forEach((child) => child.geometry.dispose());
+  object.mesh.children[0].material.dispose();
+  world.removeRigidBody(object.body);
+  objects.splice(objects.indexOf(object), 1);
+}
+
+function createObject() {
+  const player = PLAYERS[turn];
+  const shape = buildShape(pad.strokes, Math.min(innerWidth, innerHeight));
+  if (!shape) return say('That is too small. Draw something bigger.');
+
+  const material = new THREE.MeshStandardMaterial({
+    color: player.color, metalness: 0.6, roughness: 0.3, emissive: player.color, emissiveIntensity: 0.08,
+  });
+  const mesh = new THREE.Group();
+  for (const geometry of shape.geometries) {
+    const part = new THREE.Mesh(geometry, material);
+    part.castShadow = part.receiveShadow = true;
+    mesh.add(part);
+  }
+  const x = player.side * (PLAYER_X - 2);
+  mesh.position.set(x, 3, 0);
+  scene.add(mesh);
+
+  const body = world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(x, 3, 0).setCcdEnabled(true));
+  shape.colliders.forEach((collider) => world.createCollider(collider, body));
+  body.recomputeMassPropertiesFromColliders();
+  objects.push({ mesh, body });
+  if (objects.length > MAX_OBJECTS) removeObject(objects[0]);
+
+  pad.clear();
+  setMode('falling');
+  say(`${player.name} made an object: ${Math.max(1, Math.round(body.mass()))} kg`);
+  setTimeout(nextTurn, 2500);
+}
+
+ui.draw.onclick = () => {
+  pad.setColor(PLAYERS[turn].css);
+  pad.clear();
+  setMode('drawing');
+  say(`${PLAYERS[turn].name}, draw something, then press Create`);
+};
+ui.cancel.onclick = () => { setMode('ready'); say(`${PLAYERS[turn].name}, your turn`); };
+ui.clear.onclick = () => pad.clear();
+ui.create.onclick = createObject;
+
+document.getElementById('loading').remove();
+setMode('ready');
+say(`${PLAYERS[turn].name}, your turn`);
+
+const STEP = 1 / 60;
+let pending = 0;
 const timer = new THREE.Timer();
 renderer.setAnimationLoop((time) => {
   timer.update(time);
   const dt = Math.min(timer.getDelta(), 0.1);
   mixers.forEach((m) => m.update(dt));
+
+  for (pending += dt; pending >= STEP; pending -= STEP) world.step(); // same speed on every screen
+  for (const object of [...objects]) {
+    const position = object.body.translation();
+    if (position.y < -5) { removeObject(object); continue; }
+    object.mesh.position.copy(position);
+    object.mesh.quaternion.copy(object.body.rotation());
+  }
+
   controls.update();
   renderer.render(scene, camera);
 });
