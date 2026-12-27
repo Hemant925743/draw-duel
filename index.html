@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Draw Duel</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b1018;font-family:system-ui,sans-serif;color:#fff}
+  canvas{display:block;touch-action:none}
+  .hud{position:fixed;top:16px;width:min(38vw,340px);text-shadow:0 1px 4px #000;font-weight:700}
+  #p1{left:16px} #p2{right:16px;text-align:right}
+  .bar{height:16px;margin-top:6px;border:2px solid #fffc;border-radius:10px;background:#0008;overflow:hidden}
+  .fill{height:100%;width:100%}
+  #p1 .fill{background:linear-gradient(90deg,#1d6bff,#5fd0ff)}
+  #p2 .fill{background:linear-gradient(90deg,#ff9a4d,#ff2d3d);margin-left:auto}
+  #loading{position:fixed;inset:0;display:grid;place-items:center;background:#0b1018;font-size:20px}
+</style>
+</head>
+<body>
+  <div class="hud" id="p1">PLAYER 1<div class="bar"><div class="fill"></div></div></div>
+  <div class="hud" id="p2">PLAYER 2<div class="bar"><div class="fill"></div></div></div>
+  <div id="loading">Loading arena…</div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
