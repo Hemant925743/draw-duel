@@ -14,7 +14,7 @@ export function createAim(element, scene, onThrow) {
     scene.add(dot);
     return dot;
   });
-  let origin = null, start = null;
+  let origin = null, start = null, gravity = 1, thrust = 0;
 
   const hide = () => dots.forEach((d) => { d.visible = false; });
 
@@ -35,7 +35,8 @@ export function createAim(element, scene, onThrow) {
     const v = velocity(e);
     dots.forEach((dot, i) => {
       const t = (i + 1) * 0.045;
-      dot.position.set(origin.x + v.x * t, origin.y + v.y * t - 4.905 * t * t, origin.z);
+      const push = v.clone().setLength((thrust * t * t) / 2);
+      dot.position.set(origin.x + v.x * t + push.x, origin.y + v.y * t + push.y - 4.905 * gravity * t * t, origin.z);
       dot.visible = v.length() >= MIN_SPEED && dot.position.y > 0;
     });
   });
@@ -49,7 +50,12 @@ export function createAim(element, scene, onThrow) {
   element.addEventListener('pointercancel', () => { start = null; hide(); });
 
   return {
-    begin(from) { origin = from.clone(); start = null; },
+    begin(from, power) {
+      origin = from.clone();
+      gravity = power.gravity;
+      thrust = power.thrust ?? 0;
+      start = null;
+    },
     end() { origin = start = null; hide(); },
   };
 }

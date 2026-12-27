@@ -130,11 +130,11 @@ function limited(points, tolerance, max = 80) {
 }
 
 // strokes: arrays of {x, y} in pixels. screen: the shorter side of the screen in pixels.
-export function buildShape(strokes, screen) {
+export function buildShape(strokes, screen, forceMetres) {
   const used = strokes.filter((s) => s.length > 1 && pathLength(s) >= MIN_STROKE);
   if (!used.length) return null;
   const { cx, cy, size } = bounds(used.flat());
-  const metres = THREE.MathUtils.clamp((size / screen) * 3.5, 0.6, 2.4);
+  const metres = forceMetres ?? THREE.MathUtils.clamp((size / screen) * 3.5, 0.6, 2.4);
   const scale = metres / size;
   const world = (p) => ({ x: (p.x - cx) * scale, y: (cy - p.y) * scale });
 
